@@ -216,17 +216,15 @@ export default function (pi: ExtensionAPI) {
 				const same = running().find((j) => j.type === "service" && j.command === params.command && j.cwd === cwd && !j.stopReason);
 				if (same) return text(`Already running, not started again.\n${details(same)}`);
 			}
-			const id = `job-${state.next++}`;
-			const dir = join(root, id);
-			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			mkdirSync(root, { recursive: true, mode: 0o700 });
 			// Through bash, so permission checks and sandboxes that apply to bash apply here too
-			const outcome = await ctx.executeTool("bash", { command: launcher(params.command, cwd, dir), timeout: 30 }, { signal: signalArg });
+			const outcome = await ctx.executeTool("bash", { command: launcher(params.command, cwd, root), timeout: 30 }, { signal: signalArg });
 			const output = outcome.result.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 			const launched = parseLaunch(output);
 			if (!launched) throw new Error(`Not started: ${output || "bash returned nothing"}`);
 			const started = Date.now();
 			const job: Job = {
-				id, name: params.name, type: params.type, command: params.command, cwd, dir, ...launched, started,
+				id: `job-${state.next++}`, name: params.name, type: params.type, command: params.command, cwd, ...launched, started,
 				deadline: limit && started + limit, readyPattern: params.ready, ports: [], status: "running",
 			};
 			state.jobs.push(job);

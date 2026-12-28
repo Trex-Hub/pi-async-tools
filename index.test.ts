@@ -135,6 +135,21 @@ test("quitting stops jobs", async () => {
 	expect(spawnSync("pgrep", ["-f", "sleep 62.5"]).status).toBe(1);
 });
 
+test("the same command launches with the same text, so an approval is remembered", async () => {
+	const seen: string[] = [];
+	const pi = load(undefined, (command) => void seen.push(command));
+	await pi.emit("session_start");
+	const command = "echo hi";
+	await pi.call("job_start", { type: "task", name: "a", command });
+	await pi.call("job_start", { type: "task", name: "b", command });
+	await pi.call("job_start", { type: "task", name: "c", command, cwd: "/" });
+	expect(seen[0]).toBe(seen[1]!);
+	expect(seen[0]).not.toBe(seen[2]!);
+	await until(() => pi.messages.join().split("exited 0").length === 4);
+	const logs = (await pi.call("job_list")).match(/log: .*/g)!;
+	expect(new Set(logs).size).toBe(3);
+});
+
 test("a command blocked for bash is not started, and the check sees it", async () => {
 	const pi = load(undefined, (command) => (command.includes("\nrm -rf /x\n") ? "Blocked: rm" : undefined));
 	await pi.emit("session_start");

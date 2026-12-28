@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface Job {
 	id: string;
@@ -77,21 +77,24 @@ const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 /**
  * Detaches the command so bash returns at once: no tool timeout reaches the job, and it outlives /reload.
  * The command is included as is, not quoted, so extensions that check bash commands still see it.
+ * The same command gives the same text for the whole session, so an approval for it is remembered:
+ * that is why the script makes the job's directory itself.
  */
-export function launcher(command: string, cwd: string, dir: string): string {
+export function launcher(command: string, cwd: string, root: string): string {
 	return [
+		`__pi_job=$(mktemp -d ${quote(join(root, "job.XXXXXX"))}) || exit 1`,
 		"{ (",
 		`cd ${quote(cwd)} || exit 1`,
 		"export PYTHONUNBUFFERED=1",
 		command,
-		`) >${quote(join(dir, "log"))} 2>&1 </dev/null; echo $? >${quote(join(dir, "exit"))}; } >/dev/null 2>&1 &`,
-		'echo "job-pid=$! job-pgid=$$"',
+		') >"$__pi_job/log" 2>&1 </dev/null; echo $? >"$__pi_job/exit"; } >/dev/null 2>&1 &',
+		'echo "job-pid=$! job-pgid=$$ job-dir=$__pi_job"',
 	].join("\n");
 }
 
-export function parseLaunch(output: string): { pid: number; pgid: number } | undefined {
-	const m = /job-pid=(\d+) job-pgid=(\d+)/.exec(output);
-	return m ? { pid: Number(m[1]), pgid: Number(m[2]) } : undefined;
+export function parseLaunch(output: string): { pid: number; pgid: number; dir: string } | undefined {
+	const m = /job-pid=(\d+) job-pgid=(\d+) job-dir=(.+)/.exec(output);
+	return m ? { pid: Number(m[1]), pgid: Number(m[2]), dir: m[3]!.trim() } : undefined;
 }
 
 export function alive(pid: number): boolean {
@@ -103,10 +106,13 @@ export function alive(pid: number): boolean {
 	}
 }
 
-/** After a restart the pid may belong to something else; the job's own shell has its directory in its command line. */
+/** After a restart the pid may belong to something else; the job's own shell has the session's directory in its command line. */
 export function isOurs(job: Job): boolean {
 	try {
-		return execFileSync("ps", ["-ww", "-o", "command=", "-p", String(job.pid)], { encoding: "utf8" }).includes(job.dir);
+		const [, pgid, command] = /^\s*(\d+)\s+([\s\S]*)$/.exec(
+			execFileSync("ps", ["-ww", "-o", "pgid=,command=", "-p", String(job.pid)], { encoding: "utf8" }),
+		)!;
+		return Number(pgid) === job.pgid && command!.includes(dirname(job.dir));
 	} catch {
 		return false;
 	}
