@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { Agent } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -22,8 +23,38 @@ interface Update {
 
 interface Waiter {
 	ids?: Set<string>;
+	messageQueued(): boolean;
 	wake(reason: string, updates: Update[]): void;
 }
+
+/**
+ * The agent behind each run, by the run's abort signal. pi queues messages from other extensions (such as
+ * pi-link) until the tool batch ends, and ctx.hasPendingMessages() counts only the user's, so wait has to look
+ * at the agent's own queue. Kept on the prototype so a reload finds the same map instead of hooking again.
+ */
+const agentsByRun: WeakMap<AbortSignal, any> = (() => {
+	const proto = (Agent as any)?.prototype ?? {};
+	const key = Symbol.for("pi-async-tools.agentsByRun");
+	if (proto[key]) return proto[key];
+	const agents = new WeakMap<AbortSignal, any>();
+	for (const name of ["prompt", "continue"]) {
+		const original = proto[name];
+		if (typeof original !== "function") continue;
+		proto[name] = function (this: any, ...args: unknown[]) {
+			const run = original.apply(this, args);
+			if (this.signal) agents.set(this.signal, this);
+			return run;
+		};
+	}
+	proto[key] = agents;
+	return agents;
+})();
+
+/**
+ * Whether a message will reach the model as soon as the current tool calls end. Follow-ups are left out: they
+ * arrive only once the agent is done, so they would end every wait at once. False if pi's internals change.
+ */
+const messageQueued = (run: AbortSignal | undefined): boolean => !!run && agentsByRun.get(run)?.steeringQueue?.hasItems?.() === true;
 
 export default function (pi: ExtensionAPI) {
 	let root = "";
@@ -125,6 +156,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (updates.length || due.length) save();
 		if (updates.length) deliver(updates);
+		for (const waiter of [...waiters]) if (waiter.messageQueued()) waiter.wake("a message arrived", []);
 		keepAwake();
 		draw();
 	};
@@ -196,7 +228,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Run long tasks and servers in the background, with no time limit by default",
 		promptGuidelines: [
 			"Use job_start for any command that may take over 30 seconds, and for every server, emulator or watcher. Never use &, nohup or disown in bash: pi can't track or stop those.",
-			"After job_start, carry on with other work, or end your turn: you are woken automatically. Never poll or sleep. Use wait only when the next step needs the result within this turn.",
+			"After job_start, carry on with other work, or end your turn: you are woken automatically. Never poll or sleep.",
 			"Don't ask the user to run a long command in their own terminal because of time limits; job_start has none.",
 		],
 		executionMode: "sequential",
@@ -280,13 +312,20 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "wait",
 		label: "Wait",
-		description: "Pause until a background job ends or a service becomes ready, an alarm fires, the user sends a message, or the time runs out. Says which.",
-		promptSnippet: "Wait for background jobs inside the turn; the user can interrupt it by typing",
+		description:
+			"Hold this turn open until a background job ends or a service becomes ready. Rarely needed: ending your turn is the normal way to wait, and job updates, alarms and messages from the user or other agents all wake you. " +
+			"Also returns when an alarm fires, a message arrives, or the time runs out. Says which.",
+		promptSnippet: "Hold the turn open for a background job, only when ending the turn won't do",
+		promptGuidelines: [
+			"When you have nothing left to do but wait, end your turn instead of calling wait. Use wait only for a running background job whose result you need before this turn can end.",
+			"Never use wait for another agent, a reply or a person: end your turn, and their message wakes you.",
+		],
 		parameters: Type.Object({
 			jobs: Type.Optional(Type.Array(Type.String(), { description: "Job ids or names; returns at the first update from any. Omit for all" })),
 			timeout: Type.Optional(Type.String({ description: `Longest wait, e.g. '10m'. Default ${DEFAULT_WAIT}` })),
 		}),
-		async execute(_id, params, signalArg) {
+		async execute(_id, params, signalArg, _onUpdate, ctx) {
+			const run = ctx.signal;
 			const jobs = params.jobs?.length ? params.jobs.map(find) : undefined;
 			const ended = jobs?.filter((job) => job.status !== "running");
 			if (ended?.length) return text(`Already ended:\n${ended.map((job) => report(job, "Job ended.").text).join("\n\n")}`);
@@ -296,6 +335,7 @@ export default function (pi: ExtensionAPI) {
 			const { reason, updates } = await new Promise<{ reason: string; updates: Update[] }>((done) => {
 				const waiter: Waiter = {
 					ids: jobs && new Set(jobs.map((job) => job.id)),
+					messageQueued: () => messageQueued(run),
 					wake(reason, updates) {
 						waiters.delete(waiter);
 						clearTimeout(timer);
@@ -307,6 +347,7 @@ export default function (pi: ExtensionAPI) {
 				const timer = setTimeout(() => waiter.wake("time ran out", []), Math.min(ms, 2_147_483_647));
 				waiters.add(waiter);
 				if (signalArg?.aborted) aborted();
+				else if (waiter.messageQueued()) waiter.wake("a message arrived", []);
 				else signalArg?.addEventListener("abort", aborted, { once: true });
 			});
 			const waited = formatDuration(Date.now() - from);

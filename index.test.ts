@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { Agent } from "@earendil-works/pi-agent-core";
 import extension from "./index.ts";
 import { formatDuration, parseDuration } from "./jobs.ts";
 
@@ -16,6 +17,7 @@ function load(sessionId = randomUUID(), block?: (command: string) => string | un
 		sendMessage: (m: any) => messages.push(m.content),
 	} as any);
 	const ctx = {
+		signal: undefined as AbortSignal | undefined,
 		cwd: "/tmp",
 		hasUI: false,
 		sessionManager: { getSessionId: () => sessionId },
@@ -32,7 +34,7 @@ function load(sessionId = randomUUID(), block?: (command: string) => string | un
 	};
 	const call = async (name: string, args: any = {}, signal?: AbortSignal): Promise<string> =>
 		(await tools.get(name).execute("id", args, signal, undefined, ctx)).content[0].text;
-	const pi = { sessionId, messages, emit, call };
+	const pi = { sessionId, messages, emit, call, ctx };
 	open.push(pi);
 	return pi;
 }
@@ -102,6 +104,66 @@ test("wait ends on user input, on abort and on its timeout", async () => {
 	abort.abort();
 	expect(await cancelled).toContain("cancelled");
 	expect(await pi.call("wait", { timeout: "1s" })).toContain("time ran out");
+});
+
+/** Runs pi's real agent for one turn that calls wait, so a change in pi's internals fails here. */
+async function waitInAgent(pi: ReturnType<typeof load>, args: any, during: (agent: Agent) => void) {
+	let waited = "";
+	const requests: string[] = [];
+	const reply = (content: any[], stopReason: string) => {
+		const message = { role: "assistant", content, stopReason, api: "x", provider: "x", model: "x", usage: {}, timestamp: Date.now() };
+		return {
+			async *[Symbol.asyncIterator]() {
+				yield { type: "start", partial: message };
+				yield { type: "done", reason: stopReason, message };
+			},
+			result: async () => message,
+		};
+	};
+	const agent = new Agent({
+		streamFn: ((_model: any, context: any) => {
+			requests.push(JSON.stringify(context.messages));
+			return requests.length === 1 ? reply([{ type: "toolCall", id: "c", name: "wait", arguments: {} }], "toolUse") : reply([{ type: "text", text: "ok" }], "stop");
+		}) as any,
+	});
+	agent.state.tools = [{
+		name: "wait", label: "", description: "", parameters: { type: "object", properties: {} } as any,
+		execute: async () => {
+			pi.ctx.signal = agent.signal;
+			during(agent);
+			waited = await pi.call("wait", args, agent.signal);
+			return { content: [{ type: "text", text: waited }], details: undefined };
+		},
+	}];
+	await agent.prompt("go");
+	return { waited, requests };
+}
+const peer = { role: "user" as const, content: "from a peer", timestamp: 0 };
+
+test("wait ends when another extension queues a message, and the model gets it next", async () => {
+	const pi = load();
+	await pi.emit("session_start");
+	const { waited, requests } = await waitInAgent(pi, { timeout: "4s" }, (agent) => setTimeout(() => agent.steer(peer), 300));
+	expect(waited).toContain("a message arrived");
+	expect(requests[1]).toContain("from a peer");
+});
+
+test("wait returns at once when a message was already queued", async () => {
+	const pi = load();
+	await pi.emit("session_start");
+	const { waited } = await waitInAgent(pi, { timeout: "4s" }, (agent) => agent.steer(peer));
+	expect(waited).toContain("Stopped waiting after 0s: a message arrived");
+});
+
+test("a follow-up or another agent's message does not end wait", async () => {
+	const pi = load();
+	await pi.emit("session_start");
+	const other = new Agent({ streamFn: (() => {}) as any });
+	const { waited } = await waitInAgent(pi, { timeout: "2s" }, (agent) => {
+		agent.followUp(peer);
+		other.steer(peer);
+	});
+	expect(waited).toContain("time ran out");
 });
 
 test("jobs and alarms survive a reload and still report", async () => {

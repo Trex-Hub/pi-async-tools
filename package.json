@@ -8,6 +8,7 @@
   "scripts": { "test": "bun test" },
   "pi": { "extensions": ["./index.ts"] },
   "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   }
